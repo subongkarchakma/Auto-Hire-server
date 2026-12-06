@@ -5,8 +5,10 @@ import { MongoClient } from 'mongodb';
 import { healthRouter } from './src/routes/health.js';
 import { createMeRouter } from './src/routes/me.js';
 import { createAdminRouter } from './src/routes/admin.js';
+import { createBookingsRouter } from './src/routes/bookings.js';
 import { createRequireAuth } from './src/middleware/auth.js';
 import { requireRole } from './src/middleware/require-role.js';
+import { ensureIndexes } from './src/db/indexes.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -34,6 +36,12 @@ const db = connectedClient
   : null;
 const requireAuth = createRequireAuth(db);
 
+// Indexes are ensured after connecting and awaited so the first booking
+// does not race their creation. Failures are logged inside, never fatal.
+if (db) {
+  await ensureIndexes(db);
+}
+
 app.get('/', (req, res) => {
   res.send('Auto-Hire is Hiring!');
 });
@@ -41,6 +49,10 @@ app.get('/', (req, res) => {
 app.use('/', healthRouter);
 app.use('/api/me', createMeRouter(requireAuth));
 app.use('/api/admin', createAdminRouter(requireAuth, requireRole));
+app.use(
+  '/api/bookings',
+  createBookingsRouter(requireAuth, requireRole, { db, client })
+);
 
 app.listen(port, () => {
   console.log(`Auto-Hire is listening on port ${port}`);
