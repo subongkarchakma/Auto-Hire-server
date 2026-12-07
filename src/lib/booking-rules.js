@@ -40,9 +40,11 @@ const PRICE_FIELDS = {
 
 /**
  * Statuses that hold a vehicle's dates. `pending` blocks alongside
- * `approved` so two customers cannot request the same range; M9.2 re-checks
- * availability when the owner approves, catching anything that changed
- * between request and approval.
+ * `approved` so two customers cannot request the same range; approval
+ * re-checks availability first (see the approve route), catching anything
+ * that changed between request and approval. Rejection leaves this set, so
+ * the range becomes bookable again — availability is derived from status
+ * alone and needs no separate unlock step.
  */
 export const BLOCKING_STATUSES = ["pending", "approved"];
 
@@ -306,14 +308,71 @@ export function calculatePrice(vehicle, rentalType, days) {
  * Overlap query: half-open ranges `[pickup, return)`, so a vehicle
  * returning on the pickup day is free to rent again that day. Only
  * blocking statuses hold dates (see `BLOCKING_STATUSES`).
+ *
+ * `excludeId` lets the approve route re-check availability while ignoring
+ * the booking being decided on (it blocks its own range by design). Left
+ * undefined — as every M9.1 caller leaves it — the query is unchanged.
  */
-export function overlapQuery(vehicleId, pickupDate, returnDate) {
+export function overlapQuery(vehicleId, pickupDate, returnDate, excludeId) {
   return {
     vehicleId,
     status: { $in: BLOCKING_STATUSES },
     pickupDate: { $lt: returnDate },
     returnDate: { $gt: pickupDate },
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
   };
+}
+
+/**
+ * Approval is only valid strictly before the pickup day: once the pickup
+ * day has arrived the rental has effectively started, so the owner's only
+ * remaining option is rejection. Dates are plain `YYYY-MM-DD` strings, so
+ * the comparison is lexicographic (see `validateDateRange`).
+ */
+export function assertApprovableTime(pickupDate, today) {
+  if (pickupDate <= today) {
+    throw new HttpError(
+      409,
+      "too_late_to_approve",
+      "Approved bookings must be accepted before the pickup day."
+    );
+  }
+}
+
+/**
+ * The atomic decision filter: the booking must be the caller's (the owner
+ * id snapshotted from the vehicle at creation) and still be pending.
+ * Ownership and status are therefore enforced by the filter itself, so a
+ * racing decision can never double-apply and no read-then-write window
+ * exists — the same shape as `cancelFilter`.
+ */
+export function decisionFilter(bookingId, ownerId) {
+  return {
+    _id: bookingId,
+    ownerId,
+    status: "pending",
+  };
+}
+
+/**
+ * Explain why a decision did not match, against a fresh read of the
+ * booking: a booking another owner holds does not exist as far as this
+ * caller knows (404, no id enumeration), and an already-settled booking is
+ * a conflict rather than a retry.
+ */
+export function decisionFailure(booking, ownerId) {
+  if (!booking || String(booking.ownerId) !== ownerId) {
+    return new HttpError(
+      404,
+      "booking_not_found",
+      "This booking does not exist."
+    );
+  }
+  return new HttpError(
+    409,
+    "invalid_status",
+    "This booking is no longer pending."
+  );
 }
 
 /**

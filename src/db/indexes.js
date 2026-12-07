@@ -18,6 +18,13 @@ const INDEXES = [
     key: { customerId: 1, createdAt: -1 },
     name: "bookings_by_customer",
   },
+  {
+    // Owner-side list: every booking for the vehicles an owner holds,
+    // newest first (M9.2's `/dashboard/vehicle-rentals` read).
+    collection: "bookings",
+    key: { ownerId: 1, createdAt: -1 },
+    name: "bookings_by_owner",
+  },
 ];
 
 export async function ensureIndexes(db) {
