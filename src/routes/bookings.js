@@ -14,6 +14,9 @@ import {
   decisionFailure,
   decisionFilter,
   overlapQuery,
+  payFailure,
+  payFilter,
+  payOutcome,
   todayInTz,
   validateBookingInput,
   validateDateRange,
@@ -390,6 +393,154 @@ export function createBookingsRouter(requireAuth, requireRole, { db, client }) {
     }
   );
 
+  /**
+   * `POST /:id/pay` — settle an approved booking through the simulated
+   * payment flow (M10, D2). The request body is never read: the outcome
+   * comes solely from the booking's current `payment.status` in the
+   * database, so the browser has no channel to influence it.
+   *
+   * Authorization mirrors cancel: the role gate keeps non-customers out,
+   * and the pre-read proves the booking exists and is the caller's before
+   * anything is written. The D1 gates (approved, strictly before the
+   * pickup day) and the not-already-paid check are applied here *and*
+   * encoded in `payFilter`, so a race between this read and the write is
+   * settled by the conditional update itself.
+   *
+   * Exactly one conditional `findOneAndUpdate` per request — the filter
+   * carries the exact expected payment state (`absent` for a first
+   * attempt, `failed` for a retry), which is what makes the decline
+   * unavoidable and the retry succeed. No transactions, no second write:
+   * a miss is classified against a single re-read (`payFailure`) and
+   * either answered with the current state (200, no write) or the
+   * matching error. `paid` is terminal — every later attempt is 409.
+   */
+  router.post(
+    "/:id/pay",
+    requireAuth,
+    requireRole("customer"),
+    async (req, res) => {
+      try {
+        if (!db) {
+          return res.status(503).json({
+            error: "service_unavailable",
+            message: "The bookings database is unavailable.",
+          });
+        }
+
+        if (!ObjectId.isValid(req.params.id)) {
+          throw new HttpError(
+            404,
+            "booking_not_found",
+            "This booking does not exist."
+          );
+        }
+        const bookingId = new ObjectId(req.params.id);
+        const customerIdHex = req.user.id;
+        const customerId = new ObjectId(customerIdHex);
+
+        // Read first: proves the booking exists and belongs to this
+        // customer before anything is written, and supplies the booking's
+        // own timezone for the D1 "before pickup day" gate.
+        const existing = await db
+          .collection("bookings")
+          .findOne({ _id: bookingId });
+        if (!existing || String(existing.customerId) !== customerIdHex) {
+          throw new HttpError(
+            404,
+            "booking_not_found",
+            "This booking does not exist."
+          );
+        }
+        assertValidTimeZone(existing.timezone);
+        const today = todayInTz(existing.timezone);
+
+        // D1 gates in approved order: ownership above, approved, strictly
+        // before the pickup day, then not already paid. Each is re-checked
+        // by `payFilter`, so none of these pre-reads carries the decision.
+        if (existing.status !== "approved") {
+          throw new HttpError(
+            409,
+            "not_approved",
+            `A ${existing.status} booking cannot be paid.`
+          );
+        }
+        if (existing.pickupDate <= today) {
+          throw new HttpError(
+            409,
+            "too_late_to_pay",
+            "Approved bookings can only be paid before the pickup day."
+          );
+        }
+
+        // The D2 outcome rule: derived from the observed payment state
+        // alone, never from the id, `attempts`, or anything the client
+        // sent. `already_paid` is terminal, so it is answered here
+        // without even attempting a write.
+        const outcome = payOutcome(existing.payment?.status);
+        if (outcome === "already_paid") {
+          throw new HttpError(
+            409,
+            "already_paid",
+            "This booking is already paid."
+          );
+        }
+
+        // The single conditional write of the whole request. The first
+        // attempt creates the payment subdocument with `attempts: 1` and
+        // `simulated: true`; the retry sets `paid`, stamps `paidAt` and
+        // atomically `$inc`s `attempts` to 2 — all in one operation.
+        const now = new Date();
+        const decline = outcome === "decline";
+        const settled = await db.collection("bookings").findOneAndUpdate(
+          payFilter(
+            bookingId,
+            customerId,
+            today,
+            decline ? "absent" : "failed"
+          ),
+          decline
+            ? {
+                $set: {
+                  payment: {
+                    status: "failed",
+                    attempts: 1,
+                    simulated: true,
+                  },
+                  updatedAt: now,
+                },
+              }
+            : {
+                $set: {
+                  "payment.status": "paid",
+                  "payment.paidAt": now,
+                  updatedAt: now,
+                },
+                $inc: { "payment.attempts": 1 },
+              },
+          { returnDocument: "after" }
+        );
+
+        if (settled) {
+          return res.status(200).json({ booking: toBookingDto(settled) });
+        }
+
+        // The filter missed: re-read once and classify without writing
+        // again — a concurrent attempt already made the transition this
+        // request was attempting, or a precondition broke in between.
+        const current = await db
+          .collection("bookings")
+          .findOne({ _id: bookingId });
+        const failure = payFailure(current, customerIdHex, today);
+        if (failure) {
+          throw failure;
+        }
+        return res.status(200).json({ booking: toBookingDto(current) });
+      } catch (error) {
+        return sendFailure(res, "Failed to pay for booking", error);
+      }
+    }
+  );
+
   return router;
 }
 
@@ -408,6 +559,16 @@ function toBookingDto(document) {
     totalPrice: document.totalPrice,
     currency: document.currency,
     createdAt: document.createdAt,
+    // Simulated payment state (M10/D4): absent until the first attempt,
+    // so new bookings simply omit the key.
+    payment: document.payment
+      ? {
+          status: document.payment.status,
+          attempts: document.payment.attempts,
+          simulated: document.payment.simulated,
+          paidAt: document.payment.paidAt,
+        }
+      : undefined,
   };
 }
 

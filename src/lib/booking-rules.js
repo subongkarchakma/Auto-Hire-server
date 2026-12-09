@@ -378,13 +378,16 @@ export function decisionFailure(booking, ownerId) {
 /**
  * The atomic cancel filter: the booking must be the caller's and still be
  * cancellable — `pending` at any time, `approved` only strictly before the
- * pickup day (same-day would race the handover). The single update that
- * uses this filter is therefore all the authorization the cancel needs.
+ * pickup day (same-day would race the handover) — and must not already be
+ * settled (`payment.status: "paid"` is excluded; an absent or `failed`
+ * payment leaves the booking cancellable). The single update that uses
+ * this filter is therefore all the authorization the cancel needs.
  */
 export function cancelFilter(bookingId, customerId, today) {
   return {
     _id: bookingId,
     customerId,
+    "payment.status": { $ne: "paid" },
     $or: [
       { status: "pending" },
       { status: "approved", pickupDate: { $gt: today } },
@@ -395,8 +398,10 @@ export function cancelFilter(bookingId, customerId, today) {
 /**
  * Explain why a cancel attempt did not match, against a fresh read of the
  * booking: a booking someone else owns does not exist as far as this
- * caller knows (404, no id enumeration), and an already-settled booking is
- * a conflict rather than a retry.
+ * caller knows (404, no id enumeration), a settled payment is a conflict
+ * rather than a retry (`payment_settled`, D3 — `failed` never reaches
+ * here, so a declined payment stays cancellable), and an already-settled
+ * booking is a conflict rather than a retry.
  */
 export function cancelFailure(booking, customerId, today) {
   if (!booking || String(booking.customerId) !== customerId) {
@@ -404,6 +409,13 @@ export function cancelFailure(booking, customerId, today) {
       404,
       "booking_not_found",
       "This booking does not exist."
+    );
+  }
+  if (booking.payment?.status === "paid") {
+    return new HttpError(
+      409,
+      "payment_settled",
+      "This booking is paid and can no longer be cancelled."
     );
   }
   if (booking.status !== "pending" && booking.status !== "approved") {
@@ -419,4 +431,96 @@ export function cancelFailure(booking, customerId, today) {
     "too_late_to_cancel",
     "Approved bookings can only be cancelled before the pickup day."
   );
+}
+
+/**
+ * The D2 outcome rule: a pure three-way lookup on the booking's current
+ * `payment.status` — never the booking id, never `attempts`, never
+ * randomness or the clock. The same state always produces the same
+ * outcome, which is what makes the simulation reproducible and
+ * testable: a booking's first attempt always declines, a declined
+ * payment always succeeds on retry, and `paid` is terminal.
+ *
+ * A payment state outside the D4 enum (`failed`/`paid`) is a data fault
+ * and fails closed, like every other malformed persisted value here.
+ */
+export function payOutcome(paymentStatus) {
+  if (paymentStatus == null) return "decline";
+  if (paymentStatus === "failed") return "succeed";
+  if (paymentStatus === "paid") return "already_paid";
+  throw new HttpError(500, "internal_error", "The payment state is invalid.");
+}
+
+/**
+ * The atomic pay filter: the booking must be the caller's, still
+ * `approved`, still strictly before the pickup day (D1), and its payment
+ * state must be exactly the one the attempt was derived from — absent
+ * for a first attempt, `failed` for a retry. Ownership, D1 gating and
+ * the expected state are therefore all enforced by the filter itself, so
+ * a racing payment can never double-apply, a request can never skip the
+ * decline, and no read-then-write window exists — the same shape as
+ * `cancelFilter`.
+ */
+// export function payFilter(bookingId, customerId, today, expectedPayment) {
+//   return {
+//     _id: bookingId,
+//     customerId,
+//     status: "approved",
+//     pickupDate: { $gt: today },
+//     ...(expectedPayment === "absent"
+//       ? { payment: { $exists: false } }
+//       : { "payment.status": expectedPayment }),
+//   };
+// }
+
+/**
+ * Explain why a pay attempt did not match, against a single re-read
+ * (never a second write): a booking someone else holds does not exist
+ * as far as this caller knows (404, no id enumeration); a settled
+ * payment is a conflict rather than a retry (`already_paid`); a booking
+ * whose precondition broke between read and write returns the matching
+ * D1 classification (`not_approved`, `too_late_to_pay`).
+ *
+ * Returns `null` only when the observed payment state is `failed` (or
+ * still absent) with every precondition intact: the caller responds 200
+ * with the current booking and performs no write — the concurrent
+ * attempt already recorded the transition this request was making.
+ * Under the forward-only state machine (`absent → failed → paid`) the
+ * absent case is unreachable in practice; returning the observed state
+ * needs no extra error code and can never lie about the database.
+ */
+export function payFailure(booking, customerId, today) {
+  if (!booking || String(booking.customerId) !== customerId) {
+    return new HttpError(
+      404,
+      "booking_not_found",
+      "This booking does not exist."
+    );
+  }
+  if (booking.payment != null && booking.payment.status === "paid") {
+    return new HttpError(
+      409,
+      "already_paid",
+      "This booking is already paid."
+    );
+  }
+  if (booking.payment != null && booking.payment.status !== "failed") {
+    return new HttpError(500, "internal_error", "The payment state is invalid.");
+  }
+  if (booking.status !== "approved") {
+    return new HttpError(
+      409,
+      "not_approved",
+      `A ${booking.status} booking cannot be paid.`
+    );
+  }
+  // Only reachable for `approved` with pickup today or earlier.
+  if (booking.pickupDate <= today) {
+    return new HttpError(
+      409,
+      "too_late_to_pay",
+      "Approved bookings can only be paid before the pickup day."
+    );
+  }
+  return null;
 }
