@@ -461,17 +461,17 @@ export function payOutcome(paymentStatus) {
  * decline, and no read-then-write window exists — the same shape as
  * `cancelFilter`.
  */
-// export function payFilter(bookingId, customerId, today, expectedPayment) {
-//   return {
-//     _id: bookingId,
-//     customerId,
-//     status: "approved",
-//     pickupDate: { $gt: today },
-//     ...(expectedPayment === "absent"
-//       ? { payment: { $exists: false } }
-//       : { "payment.status": expectedPayment }),
-//   };
-// }
+export function payFilter(bookingId, customerId, today, expectedPayment) {
+  return {
+    _id: bookingId,
+    customerId,
+    status: "approved",
+    pickupDate: { $gt: today },
+    ...(expectedPayment === "absent"
+      ? { payment: { $exists: false } }
+      : { "payment.status": expectedPayment }),
+  };
+}
 
 /**
  * Explain why a pay attempt did not match, against a single re-read
