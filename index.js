@@ -48,7 +48,7 @@ app.get('/', (req, res) => {
 
 app.use('/', healthRouter);
 app.use('/api/me', createMeRouter(requireAuth));
-app.use('/api/admin', createAdminRouter(requireAuth, requireRole));
+app.use('/api/admin', createAdminRouter(requireAuth, requireRole, { db }));
 app.use(
   '/api/bookings',
   createBookingsRouter(requireAuth, requireRole, { db, client })
